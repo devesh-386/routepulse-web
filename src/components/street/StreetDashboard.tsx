@@ -81,10 +81,12 @@ export default function StreetDashboard() {
     const na = nearestNode(graph, ...ends[0]), nb = nearestNode(graph, ...ends[1]);
     if (na === nb) return [];
     // every kind avoids the same closed streets, so if the fastest search finds no path neither will the others
-    const fast = route("fastest", streets, graph, state, na, nb);
+    // each street is judged when the trip reaches it, not at departure (sticky closure)
+    const tm = live ? { timeline: live, departHour: h } : undefined;
+    const fast = route("fastest", streets, graph, state, na, nb, undefined, tm);
     if (!fast) return [];
-    return KINDS.map((k) => (k.kind === "fastest" ? fast : route(k.kind, streets, graph, state, na, nb))).filter((r): r is Route => r !== null);
-  }, [streets, graph, state, ends]);
+    return KINDS.map((k) => (k.kind === "fastest" ? fast : route(k.kind, streets, graph, state, na, nb, undefined, tm))).filter((r): r is Route => r !== null);
+  }, [streets, graph, state, ends, live, h]);
 
   // when every route is cut, find the next 3-hour step at which one opens again. That can take ~100 route
   // searches, so it runs after paint in short slices, once per (scenario, step, journey), and is cached.
@@ -103,7 +105,7 @@ export default function StreetDashboard() {
       if (hit !== undefined) { setReopenFound({ key: reopenKey, hour: hit }); return; }
       const t0 = performance.now();
       for (; k < steps && performance.now() - t0 < 12; k++) {
-        if (route("fastest", streets, graph, live.state(k), na, nb)) {
+        if (route("fastest", streets, graph, live.state(k), na, nb, undefined, { timeline: live, departHour: k * STEP_HOURS })) {
           reopenCache.set(reopenKey, k * STEP_HOURS);
           setReopenFound({ key: reopenKey, hour: k * STEP_HOURS });
           return;
@@ -149,7 +151,7 @@ export default function StreetDashboard() {
       <header className="sv-top">
         <div className="sv-brand"><Icon name="logo" size={30} className="sv-logo" /><span>RoutePulse</span></div>
         <span className="sv-divider" aria-hidden="true" />
-        <p className="sv-subtitle">Climate-aware intelligence layer for everyday navigation in Tamil Nadu</p>
+        <p className="sv-subtitle">Climate-aware intelligence layer for everyday navigation in Chennai</p>
         <span className="sv-mode">Max mode</span>
         <span className="sv-spacer" />
         <div className="sv-pill" title="Simulated rainfall over Chennai at the selected hour">

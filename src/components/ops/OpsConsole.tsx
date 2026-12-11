@@ -8,7 +8,7 @@ import { hourDate, hourLabel, type ScenarioData, type StaticBundle } from "@/lib
 import { useStreetSim } from "@/lib/useStreetSim";
 import { useDark } from "@/lib/useDark";
 import {
-  BANDS, bandHex, bandOf, lowLyingLabel, nearestNode, PLACES, route,
+  BANDS, bandHex, bandOf, lowLyingLabel, nearestNode, networkHealth, PLACES, route,
   streetName, streetRain, type Band, type Route, type RouteKind, type StepState, type Streets, type StreetScenario,
 } from "@/lib/streets";
 import { metres } from "@/lib/geo";
@@ -109,6 +109,13 @@ export default function OpsConsole() {
     return { closed, deep, vh, high, med, share, cond };
   }, [state, streets]);
 
+  // network health (after Wang et al. 2019): share of all street length still open and joined to the main
+  // network. It falls abruptly once enough streets close, so it warns before the closed count looks alarming.
+  const dryHealth = useMemo(() => (streets && graph && live ? networkHealth(streets, graph, live.state(0)).connectedShare : null),
+    [streets, graph, live]);
+  const health = useMemo(() => (streets && graph && state ? networkHealth(streets, graph, state) : null), [streets, graph, state]);
+  const healthRatio = health && dryHealth ? health.connectedShare / dryHealth : null;
+
   // named roads that matter most, grouped by name (a road is many segments). Ranked by length closed, then
   // length at high risk (≥ 40 %), then peak risk: at a storm peak most roads tie at 100 %, so risk alone ranks nothing.
   const threats = useMemo(() => {
@@ -188,10 +195,12 @@ export default function OpsConsole() {
     const na = nearestNode(graph, ...ends[0]), nb = nearestNode(graph, ...ends[1]);
     if (na === nb) return [];
     // every kind avoids the same closed streets, so if the fastest search finds no path neither will the others
-    const fast = route("fastest", streets, graph, state, na, nb);
+    // each street is judged when the trip reaches it, not at departure (sticky closure)
+    const tm = live ? { timeline: live, departHour: h } : undefined;
+    const fast = route("fastest", streets, graph, state, na, nb, undefined, tm);
     if (!fast) return [];
-    return KINDS.map((k) => (k.kind === "fastest" ? fast : route(k.kind, streets, graph, state, na, nb))).filter((r): r is Route => r !== null);
-  }, [streets, graph, state, ends]);
+    return KINDS.map((k) => (k.kind === "fastest" ? fast : route(k.kind, streets, graph, state, na, nb, undefined, tm))).filter((r): r is Route => r !== null);
+  }, [streets, graph, state, ends, live, h]);
 
   const selected = useMemo(() => {
     if (picked !== null) return picked;
@@ -270,6 +279,9 @@ export default function OpsConsole() {
         <Kpi label="CITY RAIN" value={cityRain === null ? "–" : cityRain.toFixed(1)} unit="mm/h" sub="mean of 4 grid cells" tone={cityRain && cityRain >= 20 ? "warn" : "info"} />
         <Kpi label="CLOSURE PEAK" value={peak.toLocaleString("en-IN")} sub={peakHour < 0 ? "" : peakHour > h ? `in ${peakHour - h} h · ${fmtSim(peakHour)}` : peakHour === h ? "now" : `passed ${h - peakHour} h ago`} tone="info"
              onClick={peak > 0 ? () => { setPlaying(false); setHour(peakHour); } : undefined} />
+        <Kpi label="CONNECTED NETWORK" value={health ? (health.connectedShare * 100).toFixed(1) : "–"} unit="%"
+             sub={dryHealth ? `of street length · ${(dryHealth * 100).toFixed(1)} % when dry` : ""}
+             tone={healthRatio === null ? "info" : healthRatio < 0.8 ? "crit" : healthRatio < 0.9 ? "high" : healthRatio < 0.98 ? "warn" : "ok"} />
         <RiskBar stats={stats} />
       </section>
 

@@ -205,13 +205,27 @@ export const lowLyingLabel = (q: number) => (q >= 170 ? "High" : q >= 85 ? "Medi
 
 export interface Graph {
   nodeOfEnd: Int32Array;      // 2 per street: start node, end node
+  // A street is split into pieces where another street's dead end meets its middle (a T-junction whose
+  // shared vertex the zoom-14 tiles dropped). Most streets are one piece, covering fractions 0..1.
+  pieceStreet: Int32Array;
+  pieceA: Int32Array;         // node at fraction f0 (towards the street's first vertex)
+  pieceB: Int32Array;         // node at fraction f1
+  pieceF0: Float64Array;
+  pieceF1: Float64Array;
   adjStart: Int32Array;       // CSR over nodes
-  adjEdge: Int32Array;        // street index
+  adjEdge: Int32Array;        // street index of the piece
+  adjPiece: Int32Array;       // piece index
+  adjFrom: Int32Array;
   adjTo: Int32Array;
   adjForward: Uint8Array;     // 1 if travelling along the street's geometry
   nodeXY: Float64Array;       // lon, lat
   mainComponent: Uint8Array;  // 1 if the node is in the largest connected component
+  splicedJunctions: number;   // dead ends joined to the middle of another street
 }
+
+/** Dead ends this close to another street's line are taken as a T-junction on it. Coordinates are quantised
+ *  to ~1.1 m, so a dropped junction vertex lies within one quantum of the through street. */
+export const SPLICE_TOLERANCE_M = 1.5;
 
 export function buildGraph(s: Streets): Graph {
   const n = s.meta.count;
@@ -231,26 +245,120 @@ export function buildGraph(s: Streets): Graph {
     nodeOfEnd[2 * i] = nodeAt(s.offsets[i]);
     nodeOfEnd[2 * i + 1] = nodeAt(s.offsets[i + 1] - 1);
   }
+
+  // ---- T-junction splice: join each dead end to the street line it touches
+  const kx = Math.cos(((s.meta.bbox[1] + s.meta.bbox[3]) / 2) * Math.PI / 180);
+  const mPerQ = q * 111_320;
+  const ends = new Int32Array(key.size);
+  for (let i = 0; i < n; i++) { ends[nodeOfEnd[2 * i]]++; ends[nodeOfEnd[2 * i + 1]]++; }
+  const CELL = 64; // quanta, ~70 m
+  const cellKey = (x: number, y: number) => Math.floor(x / CELL) * 4096 + Math.floor(y / CELL);
+  const segStreet = new Int32Array(s.verts.length / 2);
+  const grid = new Map<number, number[]>();
+  for (let i = 0; i < n; i++) {
+    for (let k = s.offsets[i]; k < s.offsets[i + 1] - 1; k++) {
+      segStreet[k] = i;
+      const x0 = s.verts[2 * k], y0 = s.verts[2 * k + 1], x1 = s.verts[2 * k + 2], y1 = s.verts[2 * k + 3];
+      for (let cx = Math.floor(Math.min(x0, x1) / CELL); cx <= Math.floor(Math.max(x0, x1) / CELL); cx++)
+        for (let cy = Math.floor(Math.min(y0, y1) / CELL); cy <= Math.floor(Math.max(y0, y1) / CELL); cy++) {
+          const ck = cx * 4096 + cy;
+          let a = grid.get(ck);
+          if (!a) grid.set(ck, (a = []));
+          a.push(k);
+        }
+    }
+  }
+  // length along each street's line, in metres, from its first vertex to each vertex
+  const along = new Float64Array(s.verts.length / 2);
+  const streetLen = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let d = 0;
+    along[s.offsets[i]] = 0;
+    for (let k = s.offsets[i] + 1; k < s.offsets[i + 1]; k++) {
+      d += Math.hypot((s.verts[2 * k] - s.verts[2 * k - 2]) * kx, s.verts[2 * k + 1] - s.verts[2 * k - 1]) * mPerQ;
+      along[k] = d;
+    }
+    streetLen[i] = d;
+  }
+  const tolQ = SPLICE_TOLERANCE_M / mPerQ;
+  const splits: Map<number, { f: number; node: number }[]> = new Map();
+  const endOwner = new Int32Array(key.size).fill(-1);
+  for (let i = 0; i < n; i++) { endOwner[nodeOfEnd[2 * i]] = i; endOwner[nodeOfEnd[2 * i + 1]] = i; }
+  let splicedJunctions = 0;
+  for (let node = 0; node < key.size; node++) {
+    if (ends[node] !== 1) continue;
+    const owner = endOwner[node];
+    const X = (xy[2 * node] - lon0) / q, Y = (xy[2 * node + 1] - lat0) / q;
+    let best = Infinity, bestK = -1, bestT = 0;
+    const seen = new Set<number>();
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      for (const k of grid.get(cellKey(X + dx * CELL, Y + dy * CELL)) ?? []) {
+        if (seen.has(k) || segStreet[k] === owner) continue;
+        seen.add(k);
+        const ax = s.verts[2 * k] * kx, ay = s.verts[2 * k + 1], bx = s.verts[2 * k + 2] * kx, by = s.verts[2 * k + 3];
+        const vx = bx - ax, vy = by - ay, L = vx * vx + vy * vy;
+        const tt = L ? Math.max(0, Math.min(1, ((X * kx - ax) * vx + (Y - ay) * vy) / L)) : 0;
+        const d = Math.hypot(X * kx - ax - tt * vx, Y - ay - tt * vy);
+        if (d < best) { best = d; bestK = k; bestT = tt; }
+      }
+    }
+    if (bestK < 0 || best > tolQ) continue;
+    const host = segStreet[bestK];
+    // a lane ending under a flyover (or over a tunnel) does not join it: only splice across the same level
+    const level = s.meta.flags.bridge | s.meta.flags.tunnel;
+    if ((s.flags[host] & level) !== (s.flags[owner] & level)) continue;
+    const len = streetLen[host];
+    if (len <= 0) continue;
+    const at = along[bestK] + bestT * (along[bestK + 1] - along[bestK]);
+    // landing on the host's own end: those already share a node unless quantisation split them; leave them
+    if (at < 1 || at > len - 1) continue;
+    let arr = splits.get(host);
+    if (!arr) splits.set(host, (arr = []));
+    arr.push({ f: at / len, node });
+    splicedJunctions++;
+  }
+
+  // ---- pieces
+  const parent = new Int32Array(key.size);
+  for (let k = 0; k < key.size; k++) parent[k] = k;
+  const find = (x: number) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+  const pStreet: number[] = [], pA: number[] = [], pB: number[] = [], pF0: number[] = [], pF1: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const cuts = (splits.get(i) ?? []).sort((a, b) => a.f - b.f);
+    let prevF = 0, prevNode = nodeOfEnd[2 * i];
+    for (let c = 0; c < cuts.length; c++) {
+      // two dead ends meeting the street within a metre of each other share one junction
+      if ((cuts[c].f - prevF) * streetLen[i] < 1 && c > 0) { parent[find(cuts[c].node)] = find(prevNode); continue; }
+      pStreet.push(i); pA.push(prevNode); pB.push(cuts[c].node); pF0.push(prevF); pF1.push(cuts[c].f);
+      prevF = cuts[c].f; prevNode = cuts[c].node;
+    }
+    pStreet.push(i); pA.push(prevNode); pB.push(nodeOfEnd[2 * i + 1]); pF0.push(prevF); pF1.push(1);
+  }
+  const P = pStreet.length;
+  const pieceStreet = Int32Array.from(pStreet), pieceA = Int32Array.from(pA, find), pieceB = Int32Array.from(pB, find);
+  const pieceF0 = Float64Array.from(pF0), pieceF1 = Float64Array.from(pF1);
+  for (let k = 0; k < 2 * n; k++) nodeOfEnd[k] = find(nodeOfEnd[k]);
+
+  // ---- adjacency over pieces
   const N = key.size;
   const deg = new Int32Array(N + 1);
-  for (let i = 0; i < n; i++) {
-    deg[nodeOfEnd[2 * i]]++;
-    if (!(s.flags[i] & s.meta.flags.oneway)) deg[nodeOfEnd[2 * i + 1]]++;
-  }
+  const oneway = (p: number) => !!(s.flags[pieceStreet[p]] & s.meta.flags.oneway);
+  for (let p = 0; p < P; p++) { deg[pieceA[p]]++; if (!oneway(p)) deg[pieceB[p]]++; }
   const adjStart = new Int32Array(N + 1);
   for (let k = 0; k < N; k++) adjStart[k + 1] = adjStart[k] + deg[k];
   const fill = adjStart.slice(0, N);
   const M = adjStart[N];
-  const adjEdge = new Int32Array(M), adjTo = new Int32Array(M), adjForward = new Uint8Array(M);
-  for (let i = 0; i < n; i++) {
-    const a = nodeOfEnd[2 * i], b = nodeOfEnd[2 * i + 1];
-    let e = fill[a]++; adjEdge[e] = i; adjTo[e] = b; adjForward[e] = 1;
-    if (!(s.flags[i] & s.meta.flags.oneway)) { e = fill[b]++; adjEdge[e] = i; adjTo[e] = a; adjForward[e] = 0; }
+  const adjEdge = new Int32Array(M), adjPiece = new Int32Array(M), adjFrom = new Int32Array(M), adjTo = new Int32Array(M);
+  const adjForward = new Uint8Array(M);
+  for (let p = 0; p < P; p++) {
+    const a = pieceA[p], b = pieceB[p];
+    let e = fill[a]++; adjEdge[e] = pieceStreet[p]; adjPiece[e] = p; adjFrom[e] = a; adjTo[e] = b; adjForward[e] = 1;
+    if (!oneway(p)) { e = fill[b]++; adjEdge[e] = pieceStreet[p]; adjPiece[e] = p; adjFrom[e] = b; adjTo[e] = a; adjForward[e] = 0; }
   }
   // largest component, treating every street as two-way for reachability
   const comp = new Int32Array(N).fill(-1);
   const und: number[][] = Array.from({ length: N }, () => []);
-  for (let i = 0; i < n; i++) { und[nodeOfEnd[2 * i]].push(nodeOfEnd[2 * i + 1]); und[nodeOfEnd[2 * i + 1]].push(nodeOfEnd[2 * i]); }
+  for (let p = 0; p < P; p++) { und[pieceA[p]].push(pieceB[p]); und[pieceB[p]].push(pieceA[p]); }
   let best = -1, bestSize = 0, c = 0;
   for (let k = 0; k < N; k++) {
     if (comp[k] !== -1) continue;
@@ -265,13 +373,35 @@ export function buildGraph(s: Streets): Graph {
   }
   const mainComponent = new Uint8Array(N);
   for (let k = 0; k < N; k++) mainComponent[k] = comp[k] === best ? 1 : 0;
-  return { nodeOfEnd, adjStart, adjEdge, adjTo, adjForward, nodeXY: new Float64Array(xy), mainComponent };
+  return { nodeOfEnd, pieceStreet, pieceA, pieceB, pieceF0, pieceF1, adjStart, adjEdge, adjPiece, adjFrom, adjTo, adjForward,
+    nodeXY: new Float64Array(xy), mainComponent, splicedJunctions };
+}
+
+/** Points of street i between fractions f0 and f1 of its length, in the street's own direction. */
+export function coordsBetween(s: Streets, i: number, f0: number, f1: number): [number, number][] {
+  const c = coordsOf(s, i);
+  if (f0 <= 0 && f1 >= 1) return c;
+  const k = Math.cos((c[0][1] * Math.PI) / 180);
+  const cum = [0];
+  for (let j = 1; j < c.length; j++) cum.push(cum[j - 1] + Math.hypot((c[j][0] - c[j - 1][0]) * k, c[j][1] - c[j - 1][1]));
+  const L = cum[cum.length - 1];
+  const at = (d: number): [number, number] => {
+    let j = 1;
+    while (j < c.length - 1 && cum[j] < d) j++;
+    const span = cum[j] - cum[j - 1] || 1, t = Math.max(0, Math.min(1, (d - cum[j - 1]) / span));
+    return [c[j - 1][0] + (c[j][0] - c[j - 1][0]) * t, c[j - 1][1] + (c[j][1] - c[j - 1][1]) * t];
+  };
+  const d0 = f0 * L, d1 = f1 * L;
+  const out: [number, number][] = [at(d0)];
+  for (let j = 1; j < c.length - 1; j++) if (cum[j] > d0 && cum[j] < d1) out.push(c[j]);
+  out.push(at(d1));
+  return out;
 }
 
 /**
- * shortcut: places snap to the largest connected piece of the street graph, because zoom-14
- * tiles drop some T-junction vertices and leave short lanes as islands; split T-junctions in
- * build_streets.py if routing ever needs those lanes.
+ * Places snap to the largest connected piece of the street graph. buildGraph splices dropped T-junctions
+ * back in, which reconnects most short lanes; what is left over (lanes that really end short of another
+ * street in the data) stays unroutable until build_streets.py splits T-junctions at source.
  */
 export function nearestNode(g: Graph, lon: number, lat: number) {
   let best = -1, bd = Infinity;
@@ -287,7 +417,13 @@ export function nearestNode(g: Graph, lon: number, lat: number) {
 
 export type RouteKind = "fastest" | "safer" | "shortest";
 
-// Vehicle limits from the v2.0 planner's profiles (config/vehicles.json): illustrative, not safety standards.
+/**
+ * Vehicle depth limits. These are policy settings, not safety standards; docs/vehicle-limits.md gives
+ * the source for each. Pregnolato et al. (2017, Transp. Res. D 55) put the depth at which a typical
+ * car starts to float at ~300 mm and air-intake flooding at ~150 mm; Tran et al. (2026, arXiv
+ * 2611.02479) use motorbike 20 / car 30 / truck 35 cm. RoutePulse is stricter on purpose: car 20 cm
+ * (two-thirds of the float depth), two-wheeler 12 cm (below the ~15 cm intake/exhaust level), bus 30 cm.
+ */
 export interface Vehicle { id: string; label: string; maxDepthCm: number; mainRoadsOnly: boolean; speed: number }
 export const VEHICLES: Vehicle[] = [
   { id: "car", label: "Car", maxDepthCm: 20, mainRoadsOnly: false, speed: 1 },
@@ -296,9 +432,44 @@ export const VEHICLES: Vehicle[] = [
 ];
 const MINOR = 4;
 
+/**
+ * Share of free-flow speed left at a standing-water depth, from the depth-disruption function of
+ * Pregnolato et al. (2017): v(w) = 0.0009 w² − 0.5529 w + 86.9448 km/h, w in mm, fitted to video and
+ * experimental data (R² = 0.95). Used as a ratio to its dry value, so it scales each road class's own
+ * free speed. Depth is capped at 300 mm, where the curve bottoms out (about 2.4 %), so a passable street
+ * never costs Infinity; vehicle limits close streets well before that.
+ * The old rule, max(0.22, 1 − 0.015·cm), kept 85 % of speed at 10 cm where the curve keeps 47 %.
+ */
+export function depthSpeedFactor(depthCm: number) {
+  if (depthCm <= 0) return 1;
+  const w = Math.min(depthCm * 10, 300);
+  const v = 0.0009 * w * w - 0.5529 * w + 86.9448;
+  return Math.min(1, Math.max(0.02, v / 86.9448));
+}
+
+/** Anything that can hand back the street state at a 3-hour step; a StreetScenario is one. */
+export interface Timeline { state(step: number): StepState; stepOf(hour: number): number }
+
+/**
+ * Time-aware routing: judge each street by its state when the vehicle gets there, not at departure.
+ * A street counts as closed if it is closed (or too deep for the vehicle) at any step from departure
+ * until the vehicle has left it plus `marginMin` ("sticky closure", Tran et al. 2026). The closed set
+ * only grows with arrival time, so earliest-arrival Dijkstra stays exact.
+ */
+export interface RouteTiming { timeline: Timeline; departHour: number; marginMin?: number }
+export const DEFAULT_MARGIN_MIN = 10;
+
+/** Search switches, for evaluation and tests only: `astar: false` falls back to plain Dijkstra. */
+export const ROUTING = { astar: true };
+
+/** A stretch of one street on a route, in travel order: fractions f0 → f1 of its length (f0 > f1 when
+ *  the route runs against the street's geometry). */
+export interface RoutePart { street: number; f0: number; f1: number }
+
 export interface Route {
   kind: RouteKind;
-  streets: number[];
+  streets: number[];     // streets in travel order, each listed once per visit
+  parts: RoutePart[];    // the exact stretches driven; a street can be entered or left part-way at a T-junction
   minutes: number;
   baseMinutes: number;   // the same path on dry, empty roads
   km: number;
@@ -306,30 +477,70 @@ export interface Route {
   meanP: number;         // length-weighted, %
   deepestCm: number;
   unestimatedKm: number; // length with no +3 h estimate; maxP and meanP cover only the rest
+  timeAware: boolean;    // streets were judged at arrival time (true) or all at departure (false)
+  arrivalHour: number;   // simulated hour of arrival; equals the departure hour when timeAware is false
 }
+
+const blocked = (s: Streets, st: StepState, i: number, v?: Vehicle) =>
+  st.status[i] >= 3 || (!!v && (st.depth[i] >= v.maxDepthCm || (v.mainRoadsOnly && s.cls[i] === MINOR)));
 
 /** Travel time on one street now, in minutes, or Infinity if it is closed (or too deep or off-limits for the vehicle). */
 export function streetMinutes(s: Streets, st: StepState, i: number, v?: Vehicle) {
-  if (st.status[i] >= 3) return Infinity;
-  if (v && (st.depth[i] >= v.maxDepthCm || (v.mainRoadsOnly && s.cls[i] === MINOR))) return Infinity;
-  const kph = s.meta.free_kph[s.cls[i]] * (v?.speed ?? 1) * Math.min(1, Math.max(0.22, 1 - 0.015 * st.depth[i]));
+  if (blocked(s, st, i, v)) return Infinity;
+  const kph = s.meta.free_kph[s.cls[i]] * (v?.speed ?? 1) * depthSpeedFactor(st.depth[i]);
   return (s.lengthDm[i] / 10000) / kph * 60;
 }
 
-function edgeCost(kind: RouteKind, s: Streets, st: StepState, i: number, v?: Vehicle) {
-  const t = streetMinutes(s, st, i, v);
-  if (!Number.isFinite(t)) return Infinity;
-  if (kind === "shortest") return s.lengthDm[i];
+function edgeCost(kind: RouteKind, s: Streets, st: StepState, i: number, t: number, frac: number) {
+  if (kind === "shortest") return s.lengthDm[i] * frac;
   if (kind === "fastest") return t;
   // safer: time, inflated by the street's simulated closure risk and by water already standing
   const p = st.p[i] === NO_FORECAST ? 0 : st.p[i] / 100;
   return t * (1 + 6 * p + (st.depth[i] > 8 ? 2 : 0));
 }
 
-export function route(kind: RouteKind, s: Streets, g: Graph, st: StepState, from: number, to: number, veh?: Vehicle): Route | null {
+/**
+ * Minutes to cross `frac` of street i entered at `enterMin` after departure, under sticky closure; Infinity
+ * if it is shut at any step between departure and leaving it plus the margin. Returns the state used for speed.
+ */
+function timedStreet(s: Streets, tm: RouteTiming, i: number, frac: number, enterMin: number, v?: Vehicle): [number, StepState] {
+  const { timeline, departHour } = tm;
+  const margin = tm.marginMin ?? DEFAULT_MARGIN_MIN;
+  const kIn = timeline.stepOf(departHour + enterMin / 60);
+  const stIn = timeline.state(kIn);
+  const t = streetMinutes(s, stIn, i, v) * frac;
+  if (!Number.isFinite(t)) return [Infinity, stIn];
+  const k0 = timeline.stepOf(departHour);
+  const kOut = timeline.stepOf(departHour + (enterMin + t + margin) / 60);
+  for (let k = k0; k <= kOut; k++) if (k !== kIn && blocked(s, timeline.state(k), i, v)) return [Infinity, stIn];
+  return [t, stIn];
+}
+
+/** Straight-line metres between two graph nodes (equirectangular; fine at city scale). */
+function nodeMetres(g: Graph, a: number, b: number) {
+  const k = Math.cos((g.nodeXY[2 * b + 1] * Math.PI) / 180);
+  const dx = (g.nodeXY[2 * a] - g.nodeXY[2 * b]) * k, dy = g.nodeXY[2 * a + 1] - g.nodeXY[2 * b + 1];
+  return Math.sqrt(dx * dx + dy * dy) * 111_320;
+}
+
+/**
+ * Route between two graph nodes. Without `timing`, every street is judged at the state `st` (the
+ * departure step). With `timing`, each street is judged when the vehicle reaches it (see RouteTiming).
+ * A* with a straight-line lower bound (0.9 × crow-flies at the fastest free speed) prunes the search;
+ * it is admissible for all three kinds because water only ever slows a street down.
+ */
+export function route(kind: RouteKind, s: Streets, g: Graph, st: StepState, from: number, to: number, veh?: Vehicle,
+  timing?: RouteTiming): Route | null {
   const N = g.mainComponent.length;
   const dist = new Float64Array(N).fill(Infinity);
+  const arrive = new Float64Array(N).fill(Infinity); // minutes after departure along the best-cost path
   const via = new Int32Array(N).fill(-1);
+  const vmax = Math.max(...s.meta.free_kph) * (veh?.speed ?? 1);
+  const lowerBound = (v: number) => {
+    if (!ROUTING.astar) return 0;
+    const m = 0.9 * nodeMetres(g, v, to);
+    return kind === "shortest" ? m * 10 : (m / 1000) / vmax * 60;
+  };
   // binary heap of [cost, node]
   const heap: number[] = [];
   const push = (c: number, v: number) => {
@@ -363,39 +574,108 @@ export function route(kind: RouteKind, s: Streets, g: Graph, st: StepState, from
     }
     return [c, v];
   };
-  dist[from] = 0;
-  push(0, from);
+  dist[from] = 0; arrive[from] = 0;
+  push(lowerBound(from), from);
   while (heap.length) {
-    const [c, v] = pop();
-    if (c > dist[v]) continue;
+    const [f, v] = pop();
+    if (f - lowerBound(v) > dist[v] + 1e-9) continue;
     if (v === to) break;
+    const c = dist[v];
     for (let e = g.adjStart[v]; e < g.adjStart[v + 1]; e++) {
-      const w = edgeCost(kind, s, st, g.adjEdge[e], veh);
-      if (!Number.isFinite(w)) continue;
-      const nc = c + w, y = g.adjTo[e];
-      if (nc < dist[y]) { dist[y] = nc; via[y] = e; push(nc, y); }
+      const i = g.adjEdge[e], pc = g.adjPiece[e];
+      const frac = g.pieceF1[pc] - g.pieceF0[pc];
+      const [t, sti] = timing ? timedStreet(s, timing, i, frac, arrive[v], veh) : [streetMinutes(s, st, i, veh) * frac, st];
+      if (!Number.isFinite(t)) continue;
+      const nc = c + edgeCost(kind, s, sti, i, t, frac), y = g.adjTo[e];
+      if (nc < dist[y]) { dist[y] = nc; arrive[y] = arrive[v] + t; via[y] = e; push(nc + lowerBound(y), y); }
     }
   }
   if (!Number.isFinite(dist[to])) return null;
-  const streets: number[] = [];
-  for (let v = to; v !== from; ) {
-    const e = via[v];
-    streets.push(g.adjEdge[e]);
-    const i = g.adjEdge[e];
-    v = g.adjForward[e] ? g.nodeOfEnd[2 * i] : g.nodeOfEnd[2 * i + 1];
+  const edges: number[] = [];
+  for (let v = to; v !== from; v = g.adjFrom[via[v]]) edges.push(via[v]);
+  edges.reverse();
+  // stretches in travel order; consecutive pieces of one street merge into one part
+  const parts: RoutePart[] = [];
+  for (const e of edges) {
+    const pc = g.adjPiece[e], i = g.adjEdge[e];
+    const [a, b] = g.adjForward[e] ? [g.pieceF0[pc], g.pieceF1[pc]] : [g.pieceF1[pc], g.pieceF0[pc]];
+    const last = parts[parts.length - 1];
+    if (last && last.street === i && Math.abs(last.f1 - a) < 1e-9) last.f1 = b;
+    else parts.push({ street: i, f0: a, f1: b });
   }
-  streets.reverse();
+  const streets = parts.map((x) => x.street);
   let minutes = 0, baseMinutes = 0, km = 0, maxP = 0, pSum = 0, deepest = 0, unknown = 0;
-  for (const i of streets) {
-    const len = s.lengthDm[i] / 10000;
-    minutes += streetMinutes(s, st, i, veh); km += len; deepest = Math.max(deepest, st.depth[i]);
+  for (const { street: i, f0, f1 } of parts) {
+    const frac = Math.abs(f1 - f0);
+    const len = s.lengthDm[i] / 10000 * frac;
+    // each street's figures come from the state it was judged at (its arrival step when time-aware)
+    const sti = timing ? timing.timeline.state(timing.timeline.stepOf(timing.departHour + minutes / 60)) : st;
+    minutes += streetMinutes(s, sti, i, veh) * frac; km += len; deepest = Math.max(deepest, sti.depth[i]);
     baseMinutes += len / (s.meta.free_kph[s.cls[i]] * (veh?.speed ?? 1)) * 60;
     // a missing estimate is unknown, not 0 %: keep it out of the risk figures and report it separately
-    if (st.p[i] === NO_FORECAST) { unknown += len; continue; }
-    maxP = Math.max(maxP, st.p[i]); pSum += st.p[i] * len;
+    if (sti.p[i] === NO_FORECAST) { unknown += len; continue; }
+    maxP = Math.max(maxP, sti.p[i]); pSum += sti.p[i] * len;
   }
   const known = km - unknown;
-  return { kind, streets, minutes, baseMinutes, km, maxP, meanP: known > 1e-9 ? pSum / known : 0, deepestCm: deepest, unestimatedKm: unknown };
+  const departHour = timing?.departHour ?? 0;
+  return { kind, streets, parts, minutes, baseMinutes, km, maxP, meanP: known > 1e-9 ? pSum / known : 0, deepestCm: deepest,
+    unestimatedKm: unknown, timeAware: !!timing, arrivalHour: timing ? departHour + minutes / 60 : departHour };
+}
+
+/** The route's exact geometry, one polyline per part, each in travel direction. */
+export function routeCoords(s: Streets, r: { parts: RoutePart[] }): [number, number][][] {
+  return r.parts.map(({ street, f0, f1 }) => {
+    const c = coordsBetween(s, street, Math.min(f0, f1), Math.max(f0, f1));
+    return f0 > f1 ? c.reverse() : c;
+  });
+}
+
+/**
+ * Evaluation helper: drive a route at simulated speed from `departHour` and count the streets that are
+ * closed (or too deep for the vehicle) at the moment it reaches them. A departure-only route can score
+ * above zero; a time-aware route never should. Returns the count and the length affected in km.
+ */
+export function arrivalViolations(s: Streets, r: Route, timeline: Timeline, departHour: number, veh?: Vehicle) {
+  let t = 0, count = 0, km = 0;
+  for (const { street: i, f0, f1 } of r.parts) {
+    const frac = Math.abs(f1 - f0);
+    const st = timeline.state(timeline.stepOf(departHour + t / 60));
+    const m = streetMinutes(s, st, i, veh) * frac;
+    if (!Number.isFinite(m)) {
+      count++; km += s.lengthDm[i] / 10000 * frac;
+      // keep the clock moving at dry speed so later streets are still judged at a sensible time
+      t += (s.lengthDm[i] / 10000 * frac) / (s.meta.free_kph[s.cls[i]] * (veh?.speed ?? 1)) * 60;
+    } else t += m;
+  }
+  return { count, km };
+}
+
+/**
+ * Network health at one step (after Wang et al. 2019, Nat. Commun. 10:2114): the share of all street
+ * length that is open AND still in the largest connected piece of the open network. Floods break a road
+ * network abruptly once enough links fail, so a falling value warns before closures alone look alarming.
+ * Compare against the same figure at a dry step: even then, lanes the data leaves unconnected keep it below 1.
+ */
+export function networkHealth(s: Streets, g: Graph, st: StepState) {
+  const N = g.mainComponent.length, P = g.pieceStreet.length;
+  const parent = new Int32Array(N);
+  for (let k = 0; k < N; k++) parent[k] = k;
+  const find = (x: number) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+  const pieceLen = (p: number) => s.lengthDm[g.pieceStreet[p]] * (g.pieceF1[p] - g.pieceF0[p]);
+  let total = 0, open = 0;
+  for (let p = 0; p < P; p++) {
+    const len = pieceLen(p);
+    total += len;
+    if (st.status[g.pieceStreet[p]] >= 3) continue;
+    open += len;
+    const a = find(g.pieceA[p]), b = find(g.pieceB[p]);
+    if (a !== b) parent[a] = b;
+  }
+  const compLen = new Float64Array(N);
+  for (let p = 0; p < P; p++) if (st.status[g.pieceStreet[p]] < 3) compLen[find(g.pieceA[p])] += pieceLen(p);
+  let biggest = 0;
+  for (let k = 0; k < N; k++) if (compLen[k] > biggest) biggest = compLen[k];
+  return { connectedShare: total ? biggest / total : 0, openShare: total ? open / total : 0 };
 }
 
 // ---------------------------------------------------------------- places

@@ -1,9 +1,16 @@
 # RoutePulse web
 
-Climate-aware intelligence layer for everyday navigation in Tamil Nadu. **Everything shown is a synthetic simulation**, never a real forecast. Keep it labelled that way.
+A climate-aware intelligence layer for everyday navigation in **Chennai**. **Everything shown is a synthetic simulation** on real Chennai street geometry. It is never a real forecast, and it must always stay labelled that way.
 
-- `/`: Chennai street view. 80,905 OSM streets coloured by simulated closure risk at +3 h, live GPS, fastest/safer/shortest routing, "Navigate in Google Maps" hand-off.
-- `/corridors`: state-wide corridor dashboard: scenarios, time slider, audience lenses, guided story, evidence-checked explanations.
+| Page | What it is |
+|---|---|
+| `/` | Landing page that introduces the three modes. |
+| `/simple` | **Simple mode**, for everyone. Search a street or place (local street names, then Nominatim), then compare up to three routes (fastest, lowest risk, balanced) by vehicle, with a plain-language explanation. |
+| `/max` | **Max mode**, for power users. Shows all 80,905 OSM streets coloured by simulated closure risk at +3 h, with live GPS, fastest, safer and shortest routes, 3D buildings, a street-level drive mode and a "Navigate in Google Maps" hand-off. |
+| `/control-room` | **Control room**, an operations console. Shows a network condition level, KPIs (including network health), a threat board, sector tiles, routes and an event log. |
+| `/api/explain` | The evidence-checked explanation API (templates plus a free LLM, with a validator). **No page calls it at the moment.** The corridor dashboard that used it was removed in the Oct 2026 redesign. See `docs/gaps.md`. |
+
+Every mode has light and dark themes. You can switch between them in the mode rail.
 
 ## Run
 
@@ -13,44 +20,59 @@ npm run dev            # http://localhost:3000
 ```
 
 Optional `.env.local` (see `.env.example`):
-- `NEXT_PUBLIC_CARTO_KEY`: basemap tiles. Without it the map still works, but the background shows CARTO's "API key required" watermark.
-- `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`: a free OpenAI-compatible provider (Groq, Gemini, OpenRouter or Ollama) for AI explanations. Without them, validated template answers are used. **Never use the Claude API**; that's a project rule.
+- `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`: a free OpenAI-compatible provider (Groq, Gemini, OpenRouter or Ollama) for AI explanations. Without them, the API answers with validated templates. **Never use the Claude API**; that's a project rule.
+- `NEXT_PUBLIC_GOOGLE_MAPS_KEY`: an optional Google roadmap and live-traffic layer for the control room. It is off without a key.
 
 Location only works on `localhost` or https.
+
+## How routing works
+
+- **Graph.** Streets become a graph in the browser (`buildGraph` in `src/lib/streets.ts`). Zoom-14 tiles dropped many T-junction vertices, which used to leave 27.7 % of streets cut off from routing. `buildGraph` now splices each dead end onto the street line it touches (within 1.5 m, on the same level, never onto a bridge or into a tunnel). That leaves **1.6 %** of streets outside the main network. A street joined part-way along is split into pieces, and routes record the exact stretches they drive (`Route.parts`).
+- **Arrival-time routing.** Each street is judged by its simulated state when the trip *reaches* it, not at departure. A street counts as closed if it is shut at any 3-hour step from departure until the vehicle has left it, plus a 10-minute margin. This is "sticky closure" (Tran et al. 2026), and it keeps the search exact.
+- **Speed in standing water.** Speed follows the published depth-disruption curve (Pregnolato et al. 2017): 47 % of free speed at 10 cm and 14 % at 20 cm. The old linear rule kept 85 % and 70 %.
+- **Vehicle limits.** Car 20 cm, two-wheeler 12 cm, bus 30 cm (main roads only). `docs/vehicle-limits.md` gives the source for each.
+- **Search.** A* with a straight-line lower bound. It returns the same routes as Dijkstra and checks fewer streets; the figures are in `docs/eval-routing.json`.
+- **Network health** (control room). This is the share of street length that is open and still joined to the main network, after Wang et al. 2019.
 
 ## Where things are
 
 | Path | What |
 |---|---|
-| `src/components/street/` | Street view: `StreetDashboard` (layout + state), `StreetMap` (MapLibre layers), `Icons`, `street.css` |
-| `src/lib/streets.ts` | Street data decoding, per-3-hour state, risk bands, routing (Dijkstra), place list |
-| `src/lib/geo.ts` | GPS hook, nearest street, coverage check, Google Maps link |
-| `src/components/` (top level) | Corridor dashboard: `Dashboard`, `MapView`, `Scrubber` (shared), `RoutePanel`, `LensPanel`, `StoryCard`, `ExplainPanel` |
+| `src/components/simple/` | Simple mode: `SimplePlanner`, `SimpleMap` |
+| `src/components/street/` | Max mode: `StreetDashboard` (layout and state), `StreetMap` (MapLibre layers), `Icons`, `street.css` |
+| `src/components/ops/` | Control room: `OpsConsole`, `ops.css` |
+| `src/components/shell/`, `hero/` | Mode rail, theme switch, transitions, landing page |
+| `src/lib/streets.ts` | Street data decoding, per-3-hour state, risk bands, graph building with T-junction splice, routing, network health, place list |
+| `src/lib/planner.ts` | Simple mode's trip planner and its plain-language explanation |
+| `src/lib/geo.ts`, `path.ts` | GPS hook, nearest street, coverage check, Google Maps link; route polylines for drive mode |
 | `src/lib/explain/` | Evidence pack, validator, templates, free-LLM call. The validator rejects any sentence whose numbers, units, routes, times or causes don't match the evidence |
 | `src/app/api/explain/route.ts` | Explanation API (strict input validation, rate limit) |
-| `public/data/` | Prebuilt data bundle. `manifest.json` is the data contract; `streets/tiles/` are pre-cut vector tiles |
-| `src/generated/` | Server-side copies of bundle JSON for the API |
+| `public/data/` | Prebuilt data bundle. `manifest.json` is the data contract; `streets/` holds the street layer and the per-scenario street states |
+| `scripts/eval-routing.ts` | Routing evaluation for the paper (departure-only vs arrival-time, A* vs Dijkstra). Writes `docs/eval-routing.json` |
+| `scripts/zone-check.ts` | Where the simulation floods, in North, Central and South Chennai, compared with the SRM survey |
+| `docs/` | `gaps.md` (gap register), `vehicle-limits.md`, `eval-routing.json` |
 
 The data is generated by the separate Python project `routepulse-dataset` (`build_bundle.py`, `build_streets.py`, `build_street_sim.py`). Don't hand-edit `public/data`.
 
 ## Checks
 
 ```bash
-npm test               # 37 unit tests: validator (33,600 template combos + adversarial cases), LLM fallbacks, street data, routing
+npm test               # 67 unit tests: validator (33,600 template combos + adversarial cases), LLM fallbacks,
+                       # street data, routing (arrival-time, A* = Dijkstra, splice), speed curve, network health
 npx tsc --noEmit && npm run lint
+npx vite-node scripts/eval-routing.ts   # ~20 min; refreshes docs/eval-routing.json
 npm run dev -- -p 3210 # then, in another terminal:
 npm run verify:ui      # headless UI checks via the local Edge/Chrome (BROWSER_PATH to override)
 ```
 
-`verify:ui` also reads `../routepulse-dataset/data/*.csv` for some independent checks; without that folder, those checks fail.
+`verify:ui` also reads `../routepulse-dataset/data/*.csv` for some independent checks. Without that folder, those checks fail.
 
-## Known limits (good places to improve)
+## Known limits
 
-- Routing snaps to the main connected street network: zoom-14 tiles drop some T-junctions, so ~28% of minor-lane segments are islands. The fix is to split T-junctions in `build_streets.py`.
-- "Low-lying" is a proxy (distance to rivers, canals, drains and coast; underpasses, bridges). No elevation data is used.
-- Place search is a preset list (`PLACES` in `streets.ts`); there's no geocoder.
-- The street view is dark mode only.
-- GPS has only been tested with simulated positions, not on a real phone.
-- Street data covers Chennai only; outside it, the app says so.
+`docs/gaps.md` lists every known gap with its status. The main ones:
 
-`PROGRESS.md` has the full build log with evidence for each step.
+- **Synthetic only.** Nothing has been compared with real Chennai flooding. The rough zone check even disagrees with a 2023 survey: the simulation floods Central and South Chennai most, while residents reported North Chennai worst.
+- **No elevation data.** "Low-lying" is a proxy built from distance to rivers, canals, drains and the coast, plus underpasses and bridges.
+- **Place search differs by mode.** Simple mode searches street names locally and falls back to OpenStreetMap Nominatim when you press Enter. Max mode and the control room still offer only the 13 preset places (`PLACES` in `streets.ts`).
+- **GPS is untested on a real phone.** It has only been tested with simulated positions.
+- **Chennai only.** Outside Chennai, the app says so.
