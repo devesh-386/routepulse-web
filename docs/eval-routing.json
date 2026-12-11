@@ -1,0 +1,73 @@
+{
+  "graph": {
+    "streets": 80905,
+    "splicedJunctions": 27740,
+    "pieces": 108645,
+    "streetsOutsideMainNetwork_pct": 1.57,
+    "buildMs": 353
+  },
+  "SC02/any": {
+    "trips": 4320,
+    "departureOnly_tripsEnteringClosedStreet": 5,
+    "departureOnly_pct": 0.12,
+    "departureOnly_closedKm": 0.54,
+    "timeAware_tripsEnteringClosedStreet": 0,
+    "odQueries_noRoute_departureOnly": 360,
+    "odQueries_noRoute_timeAware": 360,
+    "timeAware_tripsLonger": 66,
+    "timeAware_extraMinutes_median": 0,
+    "timeAware_extraMinutes_p95": 0,
+    "timeAware_extraMinutesWhenLonger_median": 3.83,
+    "timeAware_extraMinutesWhenLonger_p95": 15.56
+  },
+  "SC02/car": {
+    "trips": 4094,
+    "departureOnly_tripsEnteringClosedStreet": 23,
+    "departureOnly_pct": 0.56,
+    "departureOnly_closedKm": 14.08,
+    "timeAware_tripsEnteringClosedStreet": 0,
+    "odQueries_noRoute_departureOnly": 586,
+    "odQueries_noRoute_timeAware": 614,
+    "timeAware_tripsLonger": 68,
+    "timeAware_extraMinutes_median": 0,
+    "timeAware_extraMinutes_p95": 0,
+    "timeAware_extraMinutesWhenLonger_median": 3.7,
+    "timeAware_extraMinutesWhenLonger_p95": 19.78
+  },
+  "SC04/any": {
+    "trips": 3434,
+    "departureOnly_tripsEnteringClosedStreet": 60,
+    "departureOnly_pct": 1.75,
+    "departureOnly_closedKm": 12.23,
+    "timeAware_tripsEnteringClosedStreet": 0,
+    "odQueries_noRoute_departureOnly": 622,
+    "odQueries_noRoute_timeAware": 656,
+    "timeAware_tripsLonger": 138,
+    "timeAware_extraMinutes_median": 0,
+    "timeAware_extraMinutes_p95": 0,
+    "timeAware_extraMinutesWhenLonger_median": 4.24,
+    "timeAware_extraMinutesWhenLonger_p95": 48.79
+  },
+  "SC04/car": {
+    "trips": 2970,
+    "departureOnly_tripsEnteringClosedStreet": 21,
+    "departureOnly_pct": 0.71,
+    "departureOnly_closedKm": 8.01,
+    "timeAware_tripsEnteringClosedStreet": 0,
+    "odQueries_noRoute_departureOnly": 1086,
+    "odQueries_noRoute_timeAware": 1134,
+    "timeAware_tripsLonger": 58,
+    "timeAware_extraMinutes_median": 0,
+    "timeAware_extraMinutes_p95": 0,
+    "timeAware_extraMinutesWhenLonger_median": 1.39,
+    "timeAware_extraMinutesWhenLonger_p95": 7.11
+  },
+  "astar_vs_dijkstra": {
+    "queries": 624,
+    "sameResult": true,
+    "dijkstra_ms_median": 15.02,
+    "dijkstra_ms_p95": 40.04,
+    "astar_ms_median": 5.91,
+    "astar_ms_p95": 42.25
+  }
+}

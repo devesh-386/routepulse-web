@@ -4,7 +4,7 @@
 
 import {
   nearestNode, route, streetName,
-  type Graph, type Route, type StepState, type Streets, type Vehicle,
+  type Graph, type Route, type RouteTiming, type StepState, type Streets, type Vehicle,
 } from "./streets";
 
 export type Priority = "fastest" | "lowest_risk" | "balanced";
@@ -55,12 +55,13 @@ function via(s: Streets, ids: number[], n = 3) {
     .sort((a, b) => a.at - b.at).map((r) => r.name);
 }
 
-export function planTrip(s: Streets, g: Graph, st: StepState, from: [number, number], to: [number, number], v: Vehicle): Plan {
+export function planTrip(s: Streets, g: Graph, st: StepState, from: [number, number], to: [number, number], v: Vehicle,
+  timing?: RouteTiming): Plan {
   const a = nearestNode(g, ...from), b = nearestNode(g, ...to);
   if (a === b) return { routes: [], error: "same_point" };
   const found: Route[] = [];
   for (const kind of ["fastest", "safer", "shortest"] as const) {
-    const r = route(kind, s, g, st, a, b, v);
+    const r = route(kind, s, g, st, a, b, v, timing);
     if (r && !found.some((x) => x.streets.length === r.streets.length && x.streets.every((y, k) => y === r.streets[k]))) found.push(r);
   }
   if (!found.length) return { routes: [], error: "no_route" };
@@ -115,5 +116,6 @@ export function explain(plan: Plan, pr: Priority, vehicle: string): string {
     ? "No closure estimate exists for this hour."
     : `${b.affectedPct.toFixed(0)} % of it has standing water; the highest simulated chance that a street on it closes within 3 hours is ${b.route.maxP} %.`);
   for (const r of plan.routes) if (r !== b) out.push(`Route ${r.letter}: ${fmtMin(r.route.minutes)}, ${fmtKm(r.route.km)}, ${r.risk} risk.`);
+  if (b.route.timeAware) out.push("Each street is checked for the simulated time the trip reaches it, not only the time it leaves.");
   return out.join(" ") + DISCLAIMER;
 }

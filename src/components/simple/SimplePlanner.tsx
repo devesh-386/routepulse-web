@@ -49,7 +49,8 @@ export default function SimplePlanner() {
   const state = live ? live.state(live.stepOf(h)) : null;
 
   const plan: Plan | null = useMemo(() => (streets && graph && state && from && to
-    ? planTrip(streets, graph, state, [from.lon, from.lat], [to.lon, to.lat], vehicle) : null), [streets, graph, state, from, to, vehicle]);
+    ? planTrip(streets, graph, state, [from.lon, from.lat], [to.lon, to.lat], vehicle, live ? { timeline: live, departHour: h } : undefined)
+    : null), [streets, graph, state, from, to, vehicle, live, h]);
   const win = plan ? best(plan, priority) : null;
   const selRoute = plan?.routes.find((r) => r.key === sel) ?? null;
 

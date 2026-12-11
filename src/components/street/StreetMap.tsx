@@ -4,11 +4,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { GeoJSONSource, Map as MLMap } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { gridGeoJSON, type Network, type ScenarioData } from "@/lib/bundle";
-import { BAND_CODE, BANDS, bandHex, bandOf, PLACES, type Band, type Route, type StepState, type Streets, coordsOf } from "@/lib/streets";
+import { BAND_CODE, BANDS, bandHex, bandOf, PLACES, routeCoords, type Band, type Route, type StepState, type Streets } from "@/lib/streets";
 import { applyBasemapTheme, basemapStyle, LABELS_FROM } from "@/lib/basemap";
 import { googleAvailable, googleCopyright, googleSession } from "@/lib/basemap/google";
 import { accuracyCircle, type Fix } from "@/lib/geo";
-import { bearing, pointAt, routePath, type Path } from "@/lib/path";
+import { bearing, pointAt, routePartsPath, type Path } from "@/lib/path";
 import Icon from "./Icons";
 
 export interface Layers { risk: boolean; rain: boolean; water: boolean; closures: boolean; buildings: boolean }
@@ -294,7 +294,7 @@ export default function StreetMap(p: Props) {
     if (!ready || !m) return;
     const feats = p.routes.map((r, k) => ({
       type: "Feature" as const, properties: { active: k === p.activeRoute, kind: r.kind },
-      geometry: { type: "MultiLineString" as const, coordinates: r.streets.map((i) => coordsOf(p.streets, i)) },
+      geometry: { type: "MultiLineString" as const, coordinates: routeCoords(p.streets, r) },
     }));
     // draw the active route last so it sits on top
     feats.sort((a, b) => Number(a.properties.active) - Number(b.properties.active));
@@ -320,7 +320,7 @@ export default function StreetMap(p: Props) {
   }, [ready, p.me, p.follow]);
 
   const active = p.routes[p.activeRoute];
-  const path = useMemo(() => (p.drive && active ? routePath(p.streets, active.streets) : null), [p.drive, active, p.streets]);
+  const path = useMemo(() => (p.drive && active ? routePartsPath(p.streets, active) : null), [p.drive, active, p.streets]);
 
   return (
     <>

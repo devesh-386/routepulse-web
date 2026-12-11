@@ -16,7 +16,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "RoutePulse",
-  description: "Simulated climate impacts on Tamil Nadu road travel. Synthetic data, not a real-world forecast.",
+  description: "Simulated climate impacts on Chennai road travel. Synthetic data, not a real-world forecast.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

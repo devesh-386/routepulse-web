@@ -1,9 +1,19 @@
 // A route as one continuous polyline with distances, for anything that moves along it (drive mode, the hero car).
 
 import { metres } from "./geo";
-import { coordsOf, type Streets } from "./streets";
+import { coordsOf, routeCoords, type RoutePart, type Streets } from "./streets";
 
 export interface Path { pts: [number, number][]; cum: number[]; total: number }
+
+/** A route's exact path: its parts are already in travel order and direction, including part-streets at T-junctions. */
+export function routePartsPath(s: Streets, r: { parts: RoutePart[] }): Path | null {
+  const pts: [number, number][] = [];
+  for (const c of routeCoords(s, r)) for (const p of c) {
+    const last = pts[pts.length - 1];
+    if (!last || last[0] !== p[0] || last[1] !== p[1]) pts.push(p);
+  }
+  return pathOf(pts);
+}
 
 // the route's segments are in travel order but each one's coordinates may run either way: chain them end to start
 export function routePath(s: Streets, ids: number[]): Path | null {

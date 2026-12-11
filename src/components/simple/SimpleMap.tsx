@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { GeoJSONSource, Map as MLMap, Marker } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { coordsOf, type StepState, type Streets } from "@/lib/streets";
+import { routeCoords, type StepState, type Streets } from "@/lib/streets";
 import { applyBasemapTheme, basemapStyle, LABELS_FROM } from "@/lib/basemap";
 import { BEST_GLOW, type PlannedRoute } from "@/lib/planner";
 import Icon from "../street/Icons";
@@ -147,7 +147,7 @@ export default function SimpleMap(p: Props) {
     if (!ready || !m) return;
     const feats = p.routes.map((r) => ({
       type: "Feature" as const, properties: { key: r.key, color: r.color, win: r.key === p.winner, sel: r.key === p.sel },
-      geometry: { type: "MultiLineString" as const, coordinates: r.route.streets.map((i) => coordsOf(p.streets, i)) },
+      geometry: { type: "MultiLineString" as const, coordinates: routeCoords(p.streets, r.route) },
     })).sort((a, b) => Number(a.properties.win) - Number(b.properties.win));
     (m.getSource("routes") as GeoJSONSource).setData({ type: "FeatureCollection", features: feats });
     const fk = JSON.stringify([p.from?.lon, p.from?.lat, p.to?.lon, p.to?.lat]);
@@ -194,7 +194,7 @@ export default function SimpleMap(p: Props) {
     if (!p.routes.length) m.fitBounds([[x0, y0], [x1, y1]], { padding: 30 });
     else {
       let a = 180, b = 90, c = -180, d = -90;
-      for (const r of p.routes) for (const i of r.route.streets) for (const [x, y] of coordsOf(p.streets, i)) {
+      for (const r of p.routes) for (const line of routeCoords(p.streets, r.route)) for (const [x, y] of line) {
         a = Math.min(a, x); b = Math.min(b, y); c = Math.max(c, x); d = Math.max(d, y);
       }
       m.fitBounds([[a, b], [c, d]], { padding: PAD(), maxZoom: 16 });
