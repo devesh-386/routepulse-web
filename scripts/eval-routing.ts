@@ -73,6 +73,9 @@ for (const id of ["SC02", "SC04"]) {
       odQueries_noRoute_departureOnly: depOnlyNoRoute, odQueries_noRoute_timeAware: tdNoRoute,
       timeAware_tripsLonger: extraMin.filter((x) => x > 1e-6).length,
       timeAware_extraMinutes_median: +q(extraMin, 0.5).toFixed(2), timeAware_extraMinutes_p95: +q(extraMin, 0.95).toFixed(2),
+      // among only the trips the time-aware router changed
+      timeAware_extraMinutesWhenLonger_median: +q(extraMin.filter((x) => x > 1e-6), 0.5).toFixed(2),
+      timeAware_extraMinutesWhenLonger_p95: +q(extraMin.filter((x) => x > 1e-6), 0.95).toFixed(2),
     };
     console.log(id, veh?.id ?? "any", out[`${id}/${veh?.id ?? "any"}`]);
   }
